@@ -357,6 +357,17 @@ class StartupModelRoute(NamedTuple):
     api_key: str = ""
 
 
+def _custom_provider_ids(user_providers, custom_providers) -> set[str]:
+    """The configured ``custom:<name>`` IDs shared by startup and interactive model parsing."""
+    from hermes_cli.providers import custom_provider_slug
+
+    ids = {custom_provider_slug(str(entry.get("name") or key), str(key))
+           for key, entry in (user_providers or {}).items() if isinstance(entry, dict)}
+    ids.update(custom_provider_slug(str(entry.get("name") or ""))
+               for entry in (custom_providers or []) if isinstance(entry, dict) and _clean(entry.get("name")))
+    return ids
+
+
 def resolve_startup_model_route(
     raw_model: str, *, explicit_provider: str = "", current_provider: str = "",
     user_providers: Optional[dict] = None,
@@ -399,12 +410,8 @@ def resolve_startup_model_route(
     # the model name and the whole prompt goes to its endpoint before it 404s (#73943). The
     # configured ids come from the caller's config, the same source the ``/`` branch below uses.
     from hermes_cli.models import parse_model_input
-    from hermes_cli.providers import custom_provider_slug
-    custom_ids = {custom_provider_slug(str(entry.get("name") or key), str(key))
-                  for key, entry in (user_providers or {}).items() if isinstance(entry, dict)}
-    custom_ids.update(custom_provider_slug(str(entry.get("name") or ""))
-                      for entry in (custom_providers or []) if isinstance(entry, dict) and _clean(entry.get("name")))
-    qualified_provider, qualified_model = parse_model_input(raw, "", custom_ids=custom_ids)
+    qualified_provider, qualified_model = parse_model_input(
+        raw, "", custom_ids=_custom_provider_ids(user_providers, custom_providers))
     if qualified_provider:
         return StartupModelRoute(model=qualified_model, provider=qualified_provider)
     if "/" not in raw:
@@ -1326,36 +1333,27 @@ def _route_alias_fallback(st: _Switch, key: str) -> Optional[ModelSwitchResult]:
 
 
 def _convert_vendor_colon_slug(st: _Switch) -> None:
-    """Step c: ``vendor:model`` -> ``vendor/model``. Only without a slash: with one, the colon is
-    a variant tag (:free, :extended, :fast) that must be preserved.
-
-    On an aggregator every ``left:right`` is a slug. Elsewhere the colon is converted only when
-    ``left`` names a provider Hermes knows, so ``/model alibaba:qwen3.6-plus`` routes like
-    ``alibaba/qwen3.6-plus`` (#9748) while Ollama-style tags (``qwen3.5:4b``) stay intact."""
+    """Preserve cross-provider ``provider:model`` input; convert legacy vendor:model slugs."""
     raw_input = st.raw_input
     colon_pos = raw_input.find(":")
     cur_norm = str(st.current_provider).strip().lower()
     if colon_pos <= 0 or "/" in raw_input or cur_norm.startswith("custom") or cur_norm == "ollama":
         return
-    left = raw_input[:colon_pos].strip().lower()
-    right = raw_input[colon_pos + 1:].strip()
+    left, right = raw_input[:colon_pos].strip().lower(), raw_input[colon_pos + 1:].strip()
     if not left or not right:
         return
-    if not is_aggregator(st.current_provider) and not _names_known_provider(left, st):
-        return
+    if not is_aggregator(st.current_provider):
+        from hermes_cli.models import parse_model_input
+        provider, model = parse_model_input(
+            raw_input, st.current_provider,
+            custom_ids=_custom_provider_ids(st.user_providers, st.custom_providers))
+        if model == raw_input.strip():
+            return  # not a provider-qualified model; keep tags such as qwen3.5:4b intact
+        if provider.lower() != cur_norm:
+            st.explicit_provider, st.new_model = provider, model
+            return
     st.new_model = f"{left}/{right}"
     logger.debug("Converted vendor:model '%s' to slug '%s'", raw_input, st.new_model)
-
-
-def _names_known_provider(name: str, st: _Switch) -> bool:
-    """Whether ``name`` is a built-in provider id/alias or a provider the user configured."""
-    from hermes_cli.providers import get_provider
-    if resolve_provider_full(name, st.user_providers, st.custom_providers) is not None:
-        return True
-    try:
-        return get_provider(name, allow_network=False) is not None
-    except Exception:
-        return False
 
 
 def _route_configured_provider(st: _Switch) -> Optional[ModelSwitchResult] | bool:
@@ -1419,6 +1417,9 @@ def _route_from_model_input(st: _Switch) -> Optional[ModelSwitchResult]:
                 return fail
         else:
             _convert_vendor_colon_slug(st)
+            if st.explicit_provider:
+                if failure := _route_explicit_provider(st):
+                    return failure
 
     # Step d: if the CURRENT provider's live catalog resolved the model, step e must not
     # second-guess and switch providers — flat-namespace resellers (opencode-go/zen) return bare

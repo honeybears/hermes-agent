@@ -137,6 +137,92 @@ def test_current_custom_endpoint_passthrough_marks_current_row(monkeypatch):
     assert row["models"] == ["glm-5.1", "qwen3"]
 
 
+def test_picker_refreshes_missing_current_codex_model_from_account(monkeypatch):
+    """When a newly selected account-gated Codex model is absent from the fresh cache, verify the
+    account catalog before rendering the Discord /model picker; never guess it from the config value."""
+    current_model = "gpt-6.2-sol"
+    row = _make_provider("openai-codex", models=["gpt-6-sol"], is_current=True)
+    refresh_calls = []
+
+    def list_authenticated_providers(**_kwargs):
+        return [dict(row)]
+
+    def cached_provider_model_ids(provider, *, force_refresh=False, non_blocking=False, **_kwargs):
+        refresh_calls.append((provider, force_refresh, non_blocking))
+        return ["gpt-6-sol", current_model] if force_refresh else ["gpt-6-sol"]
+
+    monkeypatch.setattr(model_switch, "list_authenticated_providers", list_authenticated_providers)
+    monkeypatch.setattr(hermes_cli_model_switch_providers, "list_authenticated_providers", list_authenticated_providers)
+    monkeypatch.setattr("hermes_cli.models.fetch_openrouter_models", lambda *a, **k: [])
+    monkeypatch.setattr("hermes_cli.models.cached_provider_model_ids", cached_provider_model_ids)
+    monkeypatch.setattr(hermes_cli_model_switch_providers, "_with_local_runtime_row", lambda rows, *_a, **_k: rows)
+    monkeypatch.setattr(hermes_cli_model_switch_providers, "_attach_window_model_notes", lambda _rows: None)
+    monkeypatch.setattr("hermes_cli.models_validate.drop_unofferable_model_ids", lambda _rows: None)
+
+    providers = model_switch_providers.list_picker_providers(
+        current_provider="openai-codex", current_model=current_model,
+        non_blocking_catalogs=True,
+    )
+
+    assert refresh_calls == [
+        ("openai-codex", False, True), ("openai-codex", True, False),
+    ]
+    assert current_model in providers[0]["models"]
+
+
+def test_picker_keeps_verified_current_codex_model_when_catalog_is_capped(monkeypatch):
+    current_model = "gpt-6.2-sol"
+    row = _make_provider("openai-codex", models=["gpt-6-sol"], is_current=True)
+    row["total_models"] = 2
+    cached_calls = []
+
+    def list_authenticated_providers(**_kwargs):
+        return [dict(row)]
+
+    def cached_provider_model_ids(provider, *, force_refresh=False, non_blocking=False, **_kwargs):
+        cached_calls.append((provider, force_refresh, non_blocking))
+        return ["gpt-6-sol", current_model]
+
+    monkeypatch.setattr(model_switch, "list_authenticated_providers", list_authenticated_providers)
+    monkeypatch.setattr(hermes_cli_model_switch_providers, "list_authenticated_providers", list_authenticated_providers)
+    monkeypatch.setattr("hermes_cli.models.fetch_openrouter_models", lambda *a, **k: [])
+    monkeypatch.setattr("hermes_cli.models.cached_provider_model_ids", cached_provider_model_ids)
+    monkeypatch.setattr(hermes_cli_model_switch_providers, "_with_local_runtime_row", lambda rows, *_a, **_k: rows)
+    monkeypatch.setattr(hermes_cli_model_switch_providers, "_attach_window_model_notes", lambda _rows: None)
+    monkeypatch.setattr("hermes_cli.models_validate.drop_unofferable_model_ids", lambda _rows: None)
+
+    providers = model_switch_providers.list_picker_providers(
+        current_provider="openai-codex", current_model=current_model,
+        max_models=1, non_blocking_catalogs=True,
+    )
+
+    assert cached_calls == [("openai-codex", False, True)]
+    assert providers[0]["models"] == [current_model]
+
+
+def test_picker_does_not_offer_missing_codex_model_without_account_verification(monkeypatch):
+    current_model = "gpt-6.2-sol"
+    row = _make_provider("openai-codex", models=["gpt-6-sol"], is_current=True)
+
+    def list_authenticated_providers(**_kwargs):
+        return [dict(row)]
+
+    monkeypatch.setattr(model_switch, "list_authenticated_providers", list_authenticated_providers)
+    monkeypatch.setattr(hermes_cli_model_switch_providers, "list_authenticated_providers", list_authenticated_providers)
+    monkeypatch.setattr("hermes_cli.models.fetch_openrouter_models", lambda *a, **k: [])
+    monkeypatch.setattr("hermes_cli.models.cached_provider_model_ids", lambda *_a, **_k: ["gpt-6-sol"])
+    monkeypatch.setattr(hermes_cli_model_switch_providers, "_with_local_runtime_row", lambda rows, *_a, **_k: rows)
+    monkeypatch.setattr(hermes_cli_model_switch_providers, "_attach_window_model_notes", lambda _rows: None)
+    monkeypatch.setattr("hermes_cli.models_validate.drop_unofferable_model_ids", lambda _rows: None)
+
+    providers = model_switch_providers.list_picker_providers(
+        current_provider="openai-codex", current_model=current_model,
+        non_blocking_catalogs=True,
+    )
+
+    assert current_model not in providers[0]["models"]
+
+
 
 # ---------------------------------------------------------------------------
 # list_authenticated_providers: alias/canonical de-dup for Kimi (#49439)

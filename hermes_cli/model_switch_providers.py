@@ -1386,6 +1386,41 @@ def _with_local_runtime_row(providers: list[dict], current_provider: str, curren
     return rows
 
 
+def _refresh_current_codex_model_if_needed(providers: list[dict], current_model: str,
+                                          *, max_models: int | None) -> None:
+    """Verify a missing current account-gated Codex model against the live account catalog.
+
+    The normal picker read is cache-only to keep a slow provider from stalling every /model open.
+    When the saved current model is an account-gated Codex ID absent from a complete cached row,
+    stale cache contents must not hide it indefinitely: refresh just Codex and only offer the model
+    if the account API confirms it.
+    """
+    current_model = str(current_model or "").strip()
+    if not current_model:
+        return
+    row = next((p for p in providers if p.get("slug") == "openai-codex" and p.get("is_current")), None)
+    if row is None:
+        return
+    models = list(row.get("models") or [])
+    if current_model in models:
+        return
+
+    from hermes_cli.models import _model_requires_account_discovery, cached_provider_model_ids
+    if not _model_requires_account_discovery("openai-codex", current_model):
+        return
+    verified = cached_provider_model_ids("openai-codex", non_blocking=True)
+    if current_model not in verified:
+        verified = cached_provider_model_ids("openai-codex", force_refresh=True)
+        if current_model not in verified:
+            return
+    merged = list(dict.fromkeys([*verified, *models]))
+    capped = _cap_models(merged, max_models, "openai-codex")
+    if isinstance(max_models, int) and max_models > 0 and current_model not in capped:
+        capped = [current_model, *capped[:max_models - 1]]
+    row["models"] = capped
+    row["total_models"] = len(merged)
+
+
 def list_picker_providers(
     current_provider: str = "", current_base_url: str = "", user_providers: dict | None = None,
     custom_providers: list | None = None, max_models: int | None = None, current_model: str = "",
@@ -1407,6 +1442,7 @@ def list_picker_providers(
         current_model=current_model, for_picker=True, excluded_providers=excluded_providers,
         non_blocking_catalogs=non_blocking_catalogs, probe_custom_providers=probe_custom_providers,
         probe_current_custom_provider=probe_current_custom_provider)
+    _refresh_current_codex_model_if_needed(providers, current_model, max_models=max_models)
     providers = _with_local_runtime_row(providers, current_provider, current_base_url, current_model,
                                         max_models=max_models, excluded_providers=excluded_providers)
     if include_moa:

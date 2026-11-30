@@ -70,3 +70,23 @@ class TestColonFormOffAggregators:
     def test_non_provider_left_side_keeps_colon(self):
         with patch("hermes_cli.model_switch.resolve_provider_full", return_value=None):
             assert _run_switch("qwen3.5:4b", current_provider="alibaba") == "qwen3.5:4b"
+
+    def test_provider_model_switches_to_other_provider_with_bare_model_id(self):
+        with patch("hermes_cli.model_switch.resolve_alias", return_value=None), \
+             patch("hermes_cli.model_switch.list_provider_models", return_value=[]), \
+             patch("hermes_cli.runtime_provider.resolve_runtime_provider",
+                   return_value={"api_key": "test", "base_url": "https://chatgpt.com/backend-api/codex",
+                                 "api_mode": "codex_responses", "provider": "openai-codex"}), \
+             patch("hermes_cli.models_validate.validate_requested_model", return_value=_MOCK_VALIDATION), \
+             patch("hermes_cli.model_switch.get_model_info", return_value=None), \
+             patch("hermes_cli.model_switch.get_model_capabilities", return_value=None), \
+             patch("hermes_cli.models.detect_provider_for_model", return_value=None):
+            result = switch_model(
+                raw_input="openai-codex:gpt-6.2-sol",
+                current_provider="openai-api",
+                current_model="gpt-6-luna",
+            )
+
+        assert result.success, result.error_message
+        assert result.target_provider == "openai-codex"
+        assert result.new_model == "gpt-6.2-sol"
