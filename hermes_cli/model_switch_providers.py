@@ -907,6 +907,30 @@ def _overlay_has_creds(b: _PickerBuild, pid: str, hermes_slug: str, overlay) -> 
     return has_creds
 
 
+def _codex_picker_model_ids(b: _PickerBuild, configured_models: list, is_current: bool) -> list:
+    from hermes_cli.chat_catalog import without_generation_models
+    from hermes_cli.codex_models import codex_model_requires_account_discovery
+    from hermes_cli.models import cached_provider_model_ids
+
+    slug = "openai-codex"
+    selected = b.current_model if is_current and codex_model_requires_account_discovery(b.current_model) else ""
+    verified = cached_provider_model_ids(slug, non_blocking=b.non_blocking_catalogs)
+    if selected and verified and selected not in verified:
+        # Recheck a missing selection sooner than the ordinary catalog TTL. Use the first
+        # snapshot for display; the shorter TTL only schedules a deduplicated refresh.
+        cached_provider_model_ids(slug, ttl_seconds=60, non_blocking=True)
+    models = verified or without_generation_models(b.curated.get(slug, []))
+    # A gated ID needs account discovery even if it came from config or the curated fallback.
+    allowed = set(verified)
+    candidates = (
+        model for model in [*configured_models, *models]
+        if model in allowed or not codex_model_requires_account_discovery(model)
+    )
+    # Pin before either the shared cap or a messaging adapter's own display limit.
+    pinned = [selected] if selected and selected in allowed else []
+    return list(dict.fromkeys([*pinned, *candidates]))
+
+
 def _lap_overlay_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None:
     """Section 2: Hermes-only providers (nous, openai-codex, opencode-go, plugin overlays, ...)."""
     from agent.models_dev import models_dev_provider_map
@@ -921,7 +945,15 @@ def _lap_overlay_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None
             continue
         if not _overlay_has_creds(b, pid, hermes_slug, overlay):
             continue
-        if hermes_slug == "openai-codex":
+        # A providers.<overlay>.models block extends the row exactly as it does for built-in rows
+        # (section 1); section 3 never emits it because this row owns the slug (#27989).
+        configured = user_providers.get(hermes_slug) or user_providers.get(pid) if isinstance(user_providers, dict) else None
+        configured_models = _declared_model_ids(configured.get("models")) if isinstance(configured, dict) else []
+        is_current = b.current_provider in (hermes_slug, pid)
+        codex_picker = hermes_slug == "openai-codex" and b.for_picker
+        if codex_picker:
+            model_ids = _codex_picker_model_ids(b, configured_models, is_current)
+        elif hermes_slug == "openai-codex":
             # Live OAuth-backed discovery so Pro-only Codex slugs not in the static catalog
             # appear; falls back to curated when unreachable (or not yet cached on the read path).
             model_ids = _live_or_curated_ids(hermes_slug, b.curated, merge_models_dev=False,
@@ -938,13 +970,9 @@ def _lap_overlay_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None
         else:
             model_ids = _live_or_curated_ids(hermes_slug, b.curated, hermes_slug, pid,
                                              non_blocking=b.non_blocking_catalogs)
-        # A providers.<overlay>.models block extends the row exactly as it does for built-in rows
-        # (section 1); section 3 never emits it because this row owns the slug (#27989).
-        configured = user_providers.get(hermes_slug) or user_providers.get(pid) if isinstance(user_providers, dict) else None
-        if isinstance(configured, dict):
-            model_ids = list(dict.fromkeys([*_declared_model_ids(configured.get("models")), *model_ids]))
-        b.add_builtin_row(
-            hermes_slug, get_label(hermes_slug), b.current_provider in (hermes_slug, pid), model_ids, "hermes")
+        if not codex_picker and isinstance(configured, dict):
+            model_ids = list(dict.fromkeys([*configured_models, *model_ids]))
+        b.add_builtin_row(hermes_slug, get_label(hermes_slug), is_current, model_ids, "hermes")
         b.seen_slugs.add(pid.lower())
 
 
@@ -1386,41 +1414,6 @@ def _with_local_runtime_row(providers: list[dict], current_provider: str, curren
     return rows
 
 
-def _refresh_current_codex_model_if_needed(providers: list[dict], current_model: str,
-                                          *, max_models: int | None) -> None:
-    """Verify a missing current account-gated Codex model against the live account catalog.
-
-    The normal picker read is cache-only to keep a slow provider from stalling every /model open.
-    When the saved current model is an account-gated Codex ID absent from a complete cached row,
-    stale cache contents must not hide it indefinitely: refresh just Codex and only offer the model
-    if the account API confirms it.
-    """
-    current_model = str(current_model or "").strip()
-    if not current_model:
-        return
-    row = next((p for p in providers if p.get("slug") == "openai-codex" and p.get("is_current")), None)
-    if row is None:
-        return
-    models = list(row.get("models") or [])
-    if current_model in models:
-        return
-
-    from hermes_cli.models import _model_requires_account_discovery, cached_provider_model_ids
-    if not _model_requires_account_discovery("openai-codex", current_model):
-        return
-    verified = cached_provider_model_ids("openai-codex", non_blocking=True)
-    if current_model not in verified:
-        verified = cached_provider_model_ids("openai-codex", force_refresh=True)
-        if current_model not in verified:
-            return
-    merged = list(dict.fromkeys([*verified, *models]))
-    capped = _cap_models(merged, max_models, "openai-codex")
-    if isinstance(max_models, int) and max_models > 0 and current_model not in capped:
-        capped = [current_model, *capped[:max_models - 1]]
-    row["models"] = capped
-    row["total_models"] = len(merged)
-
-
 def list_picker_providers(
     current_provider: str = "", current_base_url: str = "", user_providers: dict | None = None,
     custom_providers: list | None = None, max_models: int | None = None, current_model: str = "",
@@ -1442,7 +1435,6 @@ def list_picker_providers(
         current_model=current_model, for_picker=True, excluded_providers=excluded_providers,
         non_blocking_catalogs=non_blocking_catalogs, probe_custom_providers=probe_custom_providers,
         probe_current_custom_provider=probe_current_custom_provider)
-    _refresh_current_codex_model_if_needed(providers, current_model, max_models=max_models)
     providers = _with_local_runtime_row(providers, current_provider, current_base_url, current_model,
                                         max_models=max_models, excluded_providers=excluded_providers)
     if include_moa:

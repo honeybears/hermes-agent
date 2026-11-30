@@ -137,92 +137,83 @@ def test_current_custom_endpoint_passthrough_marks_current_row(monkeypatch):
     assert row["models"] == ["glm-5.1", "qwen3"]
 
 
-def test_picker_refreshes_missing_current_codex_model_from_account(monkeypatch):
-    """When a newly selected account-gated Codex model is absent from the fresh cache, verify the
-    account catalog before rendering the Discord /model picker; never guess it from the config value."""
-    current_model = "gpt-6.2-sol"
-    row = _make_provider("openai-codex", models=["gpt-6-sol"], is_current=True)
-    refresh_calls = []
+@pytest.fixture
+def codex_picker(monkeypatch):
+    """Exercise the real picker and cache policy with only the Codex account present."""
+    from hermes_cli.providers import HERMES_OVERLAYS
 
-    def list_authenticated_providers(**_kwargs):
-        return [dict(row)]
+    slug = "openai-codex"
+    cache = {}
+    refreshes = []
+    monkeypatch.setattr("agent.models_dev.fetch_models_dev", dict)
+    monkeypatch.setattr("agent.models_dev.models_dev_provider_map", dict)
+    monkeypatch.setattr("hermes_cli.providers.hermes_overlays", lambda: {slug: HERMES_OVERLAYS[slug]})
+    monkeypatch.setattr(models_mod, "CANONICAL_PROVIDERS", [])
+    monkeypatch.setattr(model_switch_providers, "_overlay_has_creds", lambda *_a: True)
+    monkeypatch.setattr(model_switch_providers, "_build_curated_lists", lambda *_a, **_k: {
+        slug: ["gpt-6-sol", "gpt-6.2-sol"],
+    })
+    monkeypatch.setattr(model_switch_providers, "_with_local_runtime_row", lambda rows, *_a, **_k: rows)
+    monkeypatch.setattr(models_mod, "_load_provider_models_cache", lambda: cache)
+    monkeypatch.setattr(models_mod, "_credential_fingerprint", lambda _slug: "account")
+    monkeypatch.setattr(models_mod, "_spawn_swr_refresh", refreshes.append)
 
-    def cached_provider_model_ids(provider, *, force_refresh=False, non_blocking=False, **_kwargs):
-        refresh_calls.append((provider, force_refresh, non_blocking))
-        return ["gpt-6-sol", current_model] if force_refresh else ["gpt-6-sol"]
+    def fail_live_probe(*_a, **_k):
+        pytest.fail("cache-only picker made a foreground catalog probe")
 
-    monkeypatch.setattr(model_switch, "list_authenticated_providers", list_authenticated_providers)
-    monkeypatch.setattr(hermes_cli_model_switch_providers, "list_authenticated_providers", list_authenticated_providers)
-    monkeypatch.setattr("hermes_cli.models.fetch_openrouter_models", lambda *a, **k: [])
-    monkeypatch.setattr("hermes_cli.models.cached_provider_model_ids", cached_provider_model_ids)
-    monkeypatch.setattr(hermes_cli_model_switch_providers, "_with_local_runtime_row", lambda rows, *_a, **_k: rows)
-    monkeypatch.setattr(hermes_cli_model_switch_providers, "_attach_window_model_notes", lambda _rows: None)
-    monkeypatch.setattr("hermes_cli.models_validate.drop_unofferable_model_ids", lambda _rows: None)
+    monkeypatch.setattr(models_mod, "provider_model_ids", fail_live_probe)
 
-    providers = model_switch_providers.list_picker_providers(
-        current_provider="openai-codex", current_model=current_model,
-        non_blocking_catalogs=True,
-    )
+    def set_catalog(models, *, age=0):
+        cache[slug] = models_mod._cache_entry("account", models, at=models_mod.time.time() - age)
 
-    assert refresh_calls == [
-        ("openai-codex", False, True), ("openai-codex", True, False),
-    ]
-    assert current_model in providers[0]["models"]
+    def open_picker(**kwargs):
+        return model_switch_providers.list_picker_providers(
+            current_provider=slug, current_model="gpt-6.2-sol", non_blocking_catalogs=True, **kwargs,
+        )
 
-
-def test_picker_keeps_verified_current_codex_model_when_catalog_is_capped(monkeypatch):
-    current_model = "gpt-6.2-sol"
-    row = _make_provider("openai-codex", models=["gpt-6-sol"], is_current=True)
-    row["total_models"] = 2
-    cached_calls = []
-
-    def list_authenticated_providers(**_kwargs):
-        return [dict(row)]
-
-    def cached_provider_model_ids(provider, *, force_refresh=False, non_blocking=False, **_kwargs):
-        cached_calls.append((provider, force_refresh, non_blocking))
-        return ["gpt-6-sol", current_model]
-
-    monkeypatch.setattr(model_switch, "list_authenticated_providers", list_authenticated_providers)
-    monkeypatch.setattr(hermes_cli_model_switch_providers, "list_authenticated_providers", list_authenticated_providers)
-    monkeypatch.setattr("hermes_cli.models.fetch_openrouter_models", lambda *a, **k: [])
-    monkeypatch.setattr("hermes_cli.models.cached_provider_model_ids", cached_provider_model_ids)
-    monkeypatch.setattr(hermes_cli_model_switch_providers, "_with_local_runtime_row", lambda rows, *_a, **_k: rows)
-    monkeypatch.setattr(hermes_cli_model_switch_providers, "_attach_window_model_notes", lambda _rows: None)
-    monkeypatch.setattr("hermes_cli.models_validate.drop_unofferable_model_ids", lambda _rows: None)
-
-    providers = model_switch_providers.list_picker_providers(
-        current_provider="openai-codex", current_model=current_model,
-        max_models=1, non_blocking_catalogs=True,
-    )
-
-    assert cached_calls == [("openai-codex", False, True)]
-    assert providers[0]["models"] == [current_model]
+    return set_catalog, open_picker, refreshes
 
 
-def test_picker_does_not_offer_missing_codex_model_without_account_verification(monkeypatch):
-    current_model = "gpt-6.2-sol"
-    row = _make_provider("openai-codex", models=["gpt-6-sol"], is_current=True)
+def test_picker_refreshes_missing_codex_model_in_background(codex_picker):
+    set_catalog, open_picker, refreshes = codex_picker
+    regular, old, current = "gpt-6-sol", "gpt-6.2-astra", "gpt-6.2-sol"
+    set_catalog([regular, old])
+    assert open_picker()[0]["models"] == [regular, old]
+    assert refreshes == []
 
-    def list_authenticated_providers(**_kwargs):
-        return [dict(row)]
+    set_catalog([regular, old], age=90)
+    assert open_picker()[0]["models"] == [regular, old]
+    assert refreshes == ["openai-codex"]
 
-    monkeypatch.setattr(model_switch, "list_authenticated_providers", list_authenticated_providers)
-    monkeypatch.setattr(hermes_cli_model_switch_providers, "list_authenticated_providers", list_authenticated_providers)
-    monkeypatch.setattr("hermes_cli.models.fetch_openrouter_models", lambda *a, **k: [])
-    monkeypatch.setattr("hermes_cli.models.cached_provider_model_ids", lambda *_a, **_k: ["gpt-6-sol"])
-    monkeypatch.setattr(hermes_cli_model_switch_providers, "_with_local_runtime_row", lambda rows, *_a, **_k: rows)
-    monkeypatch.setattr(hermes_cli_model_switch_providers, "_attach_window_model_notes", lambda _rows: None)
-    monkeypatch.setattr("hermes_cli.models_validate.drop_unofferable_model_ids", lambda _rows: None)
-
-    providers = model_switch_providers.list_picker_providers(
-        current_provider="openai-codex", current_model=current_model,
-        non_blocking_catalogs=True,
-    )
-
-    assert current_model not in providers[0]["models"]
+    # The next open uses only the new account catalog, plus eligible explicit config models.
+    set_catalog([regular, current])
+    rows = open_picker(user_providers={"openai-codex": {"models": [old, "custom-model"]}})
+    assert rows[0]["models"] == [current, "custom-model", regular]
+    assert rows[0]["total_models"] == 3
+    assert refreshes == ["openai-codex"]
 
 
+@pytest.mark.parametrize("max_models", [None, 1, 0])
+def test_picker_pins_verified_current_codex_model_before_display_limits(codex_picker, max_models):
+    set_catalog, open_picker, refreshes = codex_picker
+    current = "gpt-6.2-sol"
+    other_models = [f"model-{i}" for i in range(75)]
+    set_catalog([*other_models, current])
+
+    rows = open_picker(max_models=max_models)
+    if max_models == 0:
+        assert rows == []
+    else:
+        assert rows[0]["models"] == ([current] if max_models == 1 else [current, *other_models])
+        assert rows[0]["total_models"] == 76
+    assert refreshes == []
+
+
+def test_picker_does_not_offer_missing_codex_model_without_account_verification(codex_picker):
+    _, open_picker, refreshes = codex_picker
+    rows = open_picker(user_providers={"openai-codex": {"models": ["gpt-6.2-sol"]}})
+    assert rows[0]["models"] == ["gpt-6-sol"]
+    assert refreshes == ["openai-codex"]
 
 # ---------------------------------------------------------------------------
 # list_authenticated_providers: alias/canonical de-dup for Kimi (#49439)
